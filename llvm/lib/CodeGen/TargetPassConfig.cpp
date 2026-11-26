@@ -1354,6 +1354,34 @@ bool TargetPassConfig::getOptimizeRegAlloc() const {
   llvm_unreachable("Invalid optimize-regalloc state");
 }
 
+// PLC-Safe: 供外部（如 AArch64TargetMachine 的 SafePassConfig 路径）强制启用
+// 优化寄存器分配。等价于命令行 -optimize-regalloc=true，但可编程调用。
+void TargetPassConfig::enableOptimizedRegAlloc() {
+  OptimizeRegAlloc = cl::BOU_TRUE;
+}
+
+// PLC-Safe: 复位优化寄存器分配开关到 BOU_UNSET，恢复「随 OptLevel 决定」的默认
+// 行为。用于 disablePLCSafe() 时同步复位，避免同一进程内 plc-safe 之后再编译 O0
+// 时，OptimizeRegAlloc 仍停在 BOU_TRUE，导致 O0 基线错误走 addOptimizedRegAlloc()
+//（Greedy RA + Scheduler/LICM）而非 addFastRegAlloc()，污染语义/资源差分。
+void TargetPassConfig::disableOptimizedRegAlloc() {
+  OptimizeRegAlloc = cl::BOU_UNSET;
+}
+
+// PLC-Safe: 全局开关。不依赖 cl::opt（cl::opt 的静态注册在 JIT 动态加载后端时
+// 可能不触发，导致 cl::ParseCommandLineOptions 报 Unknown argument）。
+// createPassConfig 据此判断是否返回 SafePassConfig。
+static bool GPLCSafe = false;
+
+void TargetPassConfig::enablePLCSafe() { GPLCSafe = true; }
+void TargetPassConfig::disablePLCSafe() {
+  GPLCSafe = false;
+  // 同步复位 OptimizeRegAlloc：enablePLCSafe 路径会经 createPassConfig 调
+  // enableOptimizedRegAlloc() 置 BOU_TRUE，若不复位，同进程后续 O0 编译会被污染。
+  disableOptimizedRegAlloc();
+}
+bool TargetPassConfig::isPLCSafe() { return GPLCSafe; }
+
 /// A dummy default pass factory indicates whether the register allocator is
 /// overridden on the command line.
 static llvm::once_flag InitializeDefaultRegisterAllocatorFlag;

@@ -157,6 +157,22 @@ public:
 
   CodeGenOpt::Level getOptLevel() const;
 
+  /// PLC-Safe: 强制让 getOptimizeRegAlloc() 返回 true（等价于 -optimize-regalloc=true），
+  /// 使 -O0 下也能走 addOptimizedRegAlloc() 而非 addFastRegAlloc()。
+  /// 定义在 TargetPassConfig.cpp（访问文件内 static cl::opt OptimizeRegAlloc）。
+  static void enableOptimizedRegAlloc();
+
+  /// PLC-Safe: 复位 OptimizeRegAlloc 到 BOU_UNSET，使 getOptimizeRegAlloc() 恢复
+  /// 「随 OptLevel 决定」的默认行为。修复 enableOptimizedRegAlloc() 置 BOU_TRUE 后
+  /// 无法复位、导致同进程内 plc-safe 之后再编译 O0 时基线仍走 Greedy RA 的 bug。
+  static void disableOptimizedRegAlloc();
+
+  /// PLC-Safe: 全局开关（不依赖 cl::opt，避免 JIT 动态加载后端时 cl 静态注册缺失的问题）。
+  /// enablePLCSafe() 设置全局标志，createPassConfig 据此返回 SafePassConfig。
+  static void enablePLCSafe();
+  static void disablePLCSafe();
+  static bool isPLCSafe();
+
   /// Returns true if one of the `-start-after`, `-start-before`, `-stop-after`
   /// or `-stop-before` options is set.
   static bool hasLimitedCodeGenPipeline();

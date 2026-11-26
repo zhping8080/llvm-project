@@ -58,6 +58,18 @@ static cl::opt<bool> EnableCCMP("aarch64-enable-ccmp",
                                 cl::desc("Enable the CCMP formation pass"),
                                 cl::init(true), cl::Hidden);
 
+
+// PLC-Safe: 安全优化子集开关。开启后走 SafePassConfig（Greedy RA，去 Scheduler/LICM）。
+// cl::opt 仅作为 llc 命令行入口；同时用 callback 同步到 TargetPassConfig 的全局标志，
+// 使 JIT 场景（不走 cl::ParseCommandLineOptions）也能通过 enablePLCSafe() 设置。
+static cl::opt<bool> EnablePLCSafe(
+    "plc-safe", cl::desc("Enable PLC-Safe optimized register allocation (Greedy RA without Scheduler/LICM)"),
+    cl::init(false), cl::Hidden,
+    cl::callback([](const bool &V) {
+      if (V) TargetPassConfig::enablePLCSafe();
+      else   TargetPassConfig::disablePLCSafe();
+    }));
+
 static cl::opt<bool>
     EnableCondBrTuning("aarch64-enable-cond-br-tune",
                        cl::desc("Enable the conditional branch tuning pass"),
@@ -516,6 +528,46 @@ public:
   std::unique_ptr<CSEConfigBase> getCSEConfig() const override;
 };
 
+// ==== PLC-Safe: 安全优化子集。只把 RA 换成 Greedy，去掉内部捆绑的
+//      MachineScheduler（重排风险）和 MachineLICM（循环外提 0 收益）。
+//      由 -plc-safe 开关触发。====
+class SafePassConfig : public AArch64PassConfig {
+public:
+  SafePassConfig(AArch64TargetMachine &TM, PassManagerBase &PM)
+      : AArch64PassConfig(TM, PM) {}
+
+  void addOptimizedRegAlloc() override {
+    // errs() << "[PLC-Safe] SafePassConfig::addOptimizedRegAlloc() entered\n";
+
+    addPass(&DetectDeadLanesID);
+    addPass(&ProcessImplicitDefsID);
+    addPass(&UnreachableMachineBlockElimID);
+    addPass(&LiveVariablesID);
+    addPass(&MachineLoopInfoID);
+    addPass(&PHIEliminationID);
+    // NOTE: 原版有 if (EarlyLiveIntervals) addPass(&LiveIntervalsID);
+    //       EarlyLiveIntervals 是 TargetPassConfig.cpp 的文件内 static cl::opt，
+    //       默认 false，子类无法访问。PLC-Safe 刻意省略（等价于默认关闭行为）。
+    addPass(&TwoAddressInstructionPassID);
+    addPass(&RegisterCoalescerID);
+    addPass(&RenameIndependentSubregsID);
+
+    // NOTE: 原版 addOptimizedRegAlloc() 在这里 addPass(&MachineSchedulerID)。
+    //       PLC-Safe 刻意删除：保持 source-order，规避重排风险，实测 0 收益。
+
+    if (addRegAssignAndRewriteOptimized()) {
+      addPass(&StackSlotColoringID);
+      addPostRewrite();
+      addPass(&MachineCopyPropagationID);
+
+      // NOTE: 原版在这里 addPass(&MachineLICMID)。
+      //       PLC-Safe 刻意删除：循环外提实测 0 收益。
+    }
+
+    // errs() << "[PLC-Safe] SafePassConfig::addOptimizedRegAlloc() done (no Scheduler, no LICM)\n";
+  }
+};
+
 } // end anonymous namespace
 
 TargetTransformInfo
@@ -524,6 +576,14 @@ AArch64TargetMachine::getTargetTransformInfo(const Function &F) const {
 }
 
 TargetPassConfig *AArch64TargetMachine::createPassConfig(PassManagerBase &PM) {
+  // PLC-Safe: 用全局开关 isPLCSafe() 判断（不依赖 cl::opt，兼容 JIT 动态加载后端）。
+  // -plc-safe 命令行 flag 通过 cl::opt 的 callback 设置同一全局标志。
+  if (EnablePLCSafe || TargetPassConfig::isPLCSafe()) {
+    // PLC-Safe: 强制启用优化寄存器分配（等价 -optimize-regalloc=true），
+    // 使 -O0 下也走 addOptimizedRegAlloc()（删减版 Greedy RA）而非 addFastRegAlloc()。
+    TargetPassConfig::enableOptimizedRegAlloc();
+    return new SafePassConfig(*this, PM);
+  }
   return new AArch64PassConfig(*this, PM);
 }
 
