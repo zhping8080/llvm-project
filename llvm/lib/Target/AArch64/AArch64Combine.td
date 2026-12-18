@@ -43,8 +43,20 @@ def AArch64PreLegalizerCombinerHelper: GICombinerHelper<
   let AdditionalArguments = [];
 }
 
+// AArch64 O0 combine set. It keeps ptr_add_immed_chain (which folds a base+Hi
+// then +Lo chain into a single base+(Hi+Lo)): the PLC large-offset split done
+// by AArch64O0PreLegalizerCombiner (see matchSplitLargePtrAddOffset in
+// AArch64O0PreLegalizerCombiner.cpp) is protected from being re-folded by an
+// AArch64-only exemption inside CombinerHelper::matchPtrAddImmedChain (a first
+// addend that is 4KB-aligned with a 12-bit second addend is left alone).
+// Keeping the rule means ordinary two-segment constant-offset chains elsewhere
+// still fold exactly as before.
+def aarch64_optnone_combines : GICombineGroup<[trivial_combines,
+    combines_for_extload, not_cmp_fold, opt_brcond_by_inverting_cond,
+    ptr_add_immed_chain]>;
+
 def AArch64O0PreLegalizerCombinerHelper: GICombinerHelper<
-  "AArch64GenO0PreLegalizerCombinerHelper", [optnone_combines]> {
+  "AArch64GenO0PreLegalizerCombinerHelper", [aarch64_optnone_combines]> {
   let DisableRuleOption = "aarch64O0prelegalizercombiner-disable-rule";
   let StateClass = "AArch64O0PreLegalizerCombinerHelperState";
   let AdditionalArguments = [];

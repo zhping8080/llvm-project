@@ -1355,12 +1355,35 @@ bool CombinerHelper::matchPtrAddImmedChain(MachineInstr &MI,
   if (!MaybeImm2Val)
     return false;
 
+  auto &MF = *MI.getMF();
+
+  // PLC large-offset split exemption: the AArch64 O0 pre-legalizer combiner
+  // (AArch64O0PreLegalizerCombiner.cpp, matchSplitLargePtrAddOffset) rewrites a
+  // single G_PTR_ADD with a wide non-4KB-aligned offset into a two-step
+  // base+Hi then +Lo chain where Hi is 4KB-aligned and Lo < 0x1000. This rule
+  // would fold that chain back into a single base+(Hi+Lo), undoing the split
+  // and forcing the wide offset to be re-materialized. Skip folding when the
+  // inner addend (Hi) is 4KB-aligned and the outer addend (Lo) is a 12-bit
+  // immediate — the signature of that split — so the split survives. Guarded
+  // to AArch64 only (AMDGPU also uses this rule in its reg-bank combiner and
+  // must be unaffected).
+  if (MF.getSubtarget().getTargetTriple().isAArch64()) {
+    // Note on naming: in this matcher Imm1 (MaybeImmVal) is the OUTER addend
+    // (MI.getOperand(2), the Lo half) and Imm2 (MaybeImm2Val) is the INNER
+    // addend (the Hi half from Add2Def). The split produces Hi (4KB-aligned,
+    // inner) + Lo (12-bit, outer), so exempt when the inner addend is
+    // 4KB-aligned and the outer addend is a 12-bit immediate.
+    uint64_t InnerHi = MaybeImm2Val->Value.getZExtValue();
+    uint64_t OuterLo = MaybeImmVal->Value.getZExtValue();
+    if ((InnerHi & 0xfff) == 0 && OuterLo < 0x1000)
+      return false;
+  }
+
   // Check if the new combined immediate forms an illegal addressing mode.
   // Do not combine if it was legal before but would get illegal.
   // To do so, we need to find a load/store user of the pointer to get
   // the access type.
   Type *AccessTy = nullptr;
-  auto &MF = *MI.getMF();
   for (auto &UseMI : MRI.use_nodbg_instructions(MI.getOperand(0).getReg())) {
     if (auto *LdSt = dyn_cast<GLoadStore>(&UseMI)) {
       AccessTy = getTypeForLLT(MRI.getType(LdSt->getReg(0)),

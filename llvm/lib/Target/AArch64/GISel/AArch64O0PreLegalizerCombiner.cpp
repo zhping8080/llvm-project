@@ -41,6 +41,86 @@ public:
       : Helper(Helper) {}
 };
 
+/// PLC address-loading compaction (see SafePlcPipeline/docs/diagnosis-isel-combine.md §8.4):
+///
+/// The PLC VariableAddress pass materializes every global variable's absolute
+/// address as `inttoptr(const)`. After IR translation that becomes a
+/// `G_PTR_ADD (G_INTTOPTR base), offset` where the offset is a large constant
+/// (up to ~1.16MB = 21 bits for the GVS block). The default O0 lowering of a
+/// non-4KB-aligned offset wider than 12 bits materializes the *whole* offset
+/// into a register (MOVi32imm/MOVi64imm) and emits a register-offset load, e.g.
+///
+///   mov  w8, #lo16          ; offset
+///   movk w8, #hi16, lsl #16
+///   mov  w9, w8             ; copy into index reg
+///   mov  x8, #base          ; base low
+///   movk x8, #base, lsl #32
+///   ldr  s0, [x8, x9]
+///
+/// That is 5-6 instructions per access. Splitting the offset into a 4KB-aligned
+/// high part and a 12-bit low part lets each half fold into a single ADD
+/// immediate:
+///
+///   mov  x8, #base          ; base low
+///   movk x8, #base, lsl #32
+///   add  x8, x8, #hi, lsl #12
+///   ldr  s0, [x8, #lo]
+///
+/// (4 instructions per access; with the per-function base bootstrap amortized,
+/// the net win is ~33% of address-loading instructions — see §8.4.)
+///
+/// Match a G_PTR_ADD whose offset is a constant that is (a) wider than 12 bits
+/// and (b) not 4KB-aligned, so it cannot be encoded in a single ADD immediate.
+static bool matchSplitLargePtrAddOffset(MachineInstr &MI,
+                                        MachineRegisterInfo &MRI,
+                                        uint64_t &Off) {
+  if (MI.getOpcode() != TargetOpcode::G_PTR_ADD)
+    return false;
+  // Note: use getIConstantVRegVal (NOT the WithLookThrough variant) so that a
+  // G_PTR_ADD whose offset is itself a folded G_PTR_ADD+constant chain is not
+  // re-matched. Otherwise the two-step result we build below would be folded
+  // back into the original large offset and we would loop forever.
+  auto Cst = getIConstantVRegVal(MI.getOperand(2).getReg(), MRI);
+  if (!Cst)
+    return false;
+  Off = Cst->getZExtValue();
+  // Only split when it actually helps: not encodable as a single ADD
+  // immediate (12-bit, or 4KB-aligned 12-bit-shifted), and the high part is
+  // non-zero.
+  if (Off <= 0xfff)
+    return false;                    // single ADDXri #imm
+  if ((Off & 0xfff) == 0)
+    return false;                    // single ADDXri #imm, lsl #12
+  return true;
+}
+
+/// Apply: rewrite  dst = G_PTR_ADD base, Off  into
+///         mid = G_PTR_ADD base, Hi   (Hi = Off & ~0xfff, 4KB-aligned)
+///         dst = G_PTR_ADD mid,  Lo   (Lo = Off & 0xfff)
+static bool applySplitLargePtrAddOffset(MachineInstr &MI,
+                                        MachineRegisterInfo &MRI,
+                                        MachineIRBuilder &B,
+                                        GISelChangeObserver &Observer,
+                                        uint64_t &Off) {
+  uint64_t Hi = Off & ~0xfffULL;
+  uint64_t Lo = Off & 0xfffULL;
+  Register Base = MI.getOperand(1).getReg();
+  Register Dst = MI.getOperand(0).getReg();
+  LLT PtrTy = MRI.getType(Dst);
+  // Erase the original G_PTR_ADD and rebuild it as a two-step add. We build
+  // into the original destination register so its uses are unaffected. Set the
+  // insertion point to the next node first, since MI is about to be erased.
+  B.setInstrAndDebugLoc(*MI.getNextNode());
+  Observer.erasingInstr(MI);
+  MI.eraseFromParent();
+
+  auto HiCst = B.buildConstant(LLT::scalar(64), Hi);
+  auto Mid = B.buildPtrAdd(PtrTy, Base, HiCst);
+  auto LoCst = B.buildConstant(LLT::scalar(64), Lo);
+  B.buildPtrAdd(Dst, Mid.getReg(0), LoCst);
+  return true;
+}
+
 #define AARCH64O0PRELEGALIZERCOMBINERHELPER_GENCOMBINERHELPER_DEPS
 #include "AArch64GenO0PreLegalizeGICombiner.inc"
 #undef AARCH64O0PRELEGALIZERCOMBINERHELPER_GENCOMBINERHELPER_DEPS
@@ -81,6 +161,13 @@ bool AArch64O0PreLegalizerCombinerInfo::combine(GISelChangeObserver &Observer,
 
   unsigned Opc = MI.getOpcode();
   switch (Opc) {
+  case TargetOpcode::G_PTR_ADD: {
+    uint64_t Off;
+    if (matchSplitLargePtrAddOffset(MI, B.getMF().getRegInfo(), Off))
+      return applySplitLargePtrAddOffset(MI, B.getMF().getRegInfo(), B,
+                                         Observer, Off);
+    return false;
+  }
   case TargetOpcode::G_CONCAT_VECTORS:
     return Helper.tryCombineConcatVectors(MI);
   case TargetOpcode::G_SHUFFLE_VECTOR:
