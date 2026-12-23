@@ -13,6 +13,8 @@
 
 #include "AArch64GlobalISelUtils.h"
 #include "AArch64TargetMachine.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/GlobalISel/Combiner.h"
 #include "llvm/CodeGen/GlobalISel/CombinerHelper.h"
 #include "llvm/CodeGen/GlobalISel/CombinerInfo.h"
@@ -239,7 +241,34 @@ bool AArch64O0PreLegalizerCombiner::runOnMachineFunction(MachineFunction &MF) {
   AArch64O0PreLegalizerCombinerInfo PCInfo(
       false, F.hasOptSize(), F.hasMinSize(), KB, nullptr /* MDT */);
   Combiner C(PCInfo, &TPC);
-  return C.combineMachineInstrs(MF, nullptr /* CSEInfo */);
+  bool Changed = C.combineMachineInstrs(MF, nullptr /* CSEInfo */);
+  // Reuse page additions after offset splitting and before the localizer.
+  // Within one block the first definition dominates subsequent uses.
+  auto &MRI = MF.getRegInfo();
+  for (auto &MBB : MF) {
+    DenseMap<std::pair<Register, uint64_t>, Register> Pages;
+    for (auto &MI : make_early_inc_range(MBB)) {
+      if (MI.getOpcode() != TargetOpcode::G_PTR_ADD || MI.getFlags())
+        continue;
+      Register Dst = MI.getOperand(0).getReg();
+      Register Base = MI.getOperand(1).getReg();
+      if (!Base.isVirtual() || MRI.getType(Base) != LLT::pointer(0, 64))
+        continue;
+      auto Off = getIConstantVRegVal(MI.getOperand(2).getReg(), MRI);
+      if (!Off || Off->getBitWidth() != 64 || Off->isZero() ||
+          Off->getZExtValue() > 0xfff000 || (Off->getZExtValue() & 4095))
+        continue;
+      auto Key = std::make_pair(Base, Off->getZExtValue());
+      auto Found = Pages.try_emplace(Key, Dst);
+      if (!Found.second && MRI.getRegClassOrNull(Dst) == nullptr &&
+          MRI.getRegClassOrNull(Found.first->second) == nullptr) {
+        MRI.replaceRegWith(Dst, Found.first->second);
+        MI.eraseFromParent();
+        Changed = true;
+      }
+    }
+  }
+  return Changed;
 }
 
 char AArch64O0PreLegalizerCombiner::ID = 0;
