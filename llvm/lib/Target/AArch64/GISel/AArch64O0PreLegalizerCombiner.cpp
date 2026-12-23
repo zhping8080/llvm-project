@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AArch64GlobalISelUtils.h"
+#include "AArch64Subtarget.h"
 #include "AArch64TargetMachine.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -152,6 +153,53 @@ public:
                MachineIRBuilder &B) const override;
 };
 
+// LLVM 15 translates memset.inline to a generic intrinsic without an MMO.
+// Do not turn it into G_MEMSET: legalization may introduce a library call.
+static bool tryInlineSmallMemset(MachineInstr &MI, MachineIRBuilder &B) {
+  if (MI.getIntrinsicID() != Intrinsic::memset_inline ||
+      MI.getNumExplicitOperands() != 5 || !MI.getOperand(1).isReg() ||
+      !MI.getOperand(2).isReg() || !MI.getOperand(3).isImm() ||
+      !MI.getOperand(4).isImm() || MI.getOperand(4).getImm() != 0 ||
+      !MI.memoperands_empty())
+    return false;
+
+  uint64_t Len = MI.getOperand(3).getImm();
+  Register Dst = MI.getOperand(1).getReg();
+  Register Byte = MI.getOperand(2).getReg();
+  auto &MRI = MI.getMF()->getRegInfo();
+  if (Len > 32 || MRI.getType(Dst) != LLT::pointer(0, 64) ||
+      MRI.getType(Byte) != LLT::scalar(8))
+    return false;
+
+  // Alignment information is unavailable. Use only byte stores on strict
+  // alignment targets and never write outside [Dst, Dst + Len).
+  bool Strict = MI.getMF()->getSubtarget<AArch64Subtarget>().requiresStrictAlign();
+  B.setInstrAndDebugLoc(MI);
+  Register Splat;
+  for (unsigned Offset = 0; Offset < Len;) {
+    unsigned Size = Strict ? 1 : PowerOf2Floor(std::min<uint64_t>(8, Len - Offset));
+    Register Val = Byte;
+    if (Size > 1) {
+      LLT Ty = LLT::scalar(Size * 8);
+      if (!Splat) {
+        if (auto C = getIConstantVRegVal(Byte, MRI)) {
+          Splat = B.buildConstant(Ty, APInt::getSplat(Size * 8, *C)).getReg(0);
+        } else {
+          auto Ones = B.buildConstant(Ty, APInt::getSplat(Size * 8, APInt(8, 1)));
+          Splat = B.buildMul(Ty, B.buildZExt(Ty, Byte), Ones).getReg(0);
+        }
+      }
+      Val = MRI.getType(Splat) == Ty ? Splat : B.buildTrunc(Ty, Splat).getReg(0);
+    }
+    Register Addr;
+    B.materializePtrAdd(Addr, Dst, LLT::scalar(64), Offset);
+    B.buildStore(Val, Addr, MachinePointerInfo(), Align(1));
+    Offset += Size;
+  }
+  MI.eraseFromParent();
+  return true;
+}
+
 bool AArch64O0PreLegalizerCombinerInfo::combine(GISelChangeObserver &Observer,
                                                 MachineInstr &MI,
                                                 MachineIRBuilder &B) const {
@@ -174,6 +222,8 @@ bool AArch64O0PreLegalizerCombinerInfo::combine(GISelChangeObserver &Observer,
     return Helper.tryCombineConcatVectors(MI);
   case TargetOpcode::G_SHUFFLE_VECTOR:
     return Helper.tryCombineShuffleVector(MI);
+  case TargetOpcode::G_INTRINSIC_W_SIDE_EFFECTS:
+    return tryInlineSmallMemset(MI, B);
   case TargetOpcode::G_MEMCPY_INLINE:
     return Helper.tryEmitMemcpyInline(MI);
   case TargetOpcode::G_MEMCPY:
